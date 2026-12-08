@@ -1,6 +1,14 @@
 #!/usr/bin/env python3
 """
-rankings.py  (v3)  —  WHOLE-UNIVERSE Indian mutual-fund ranking engine.
+rankings.py  (v5)  —  WHOLE-UNIVERSE Indian mutual-fund ranking engine.
+
+v5 adds, on top of v3/v4:
+  * 20 categories covered (equity caps, hybrids, index variants, arbitrage, liquid)
+    so every fund you actually hold is scored dynamically.
+  * SPARKLINE: a per-fund 5y growth series (rebased to 100) -> "spark".
+  * PERCENTILES: per-metric percentile within category -> "pctl" (precise drivers).
+  * TRAILING RETURNS: 1m/3m/6m/1y/2y/3y/5y/7y/10y -> metrics.trailing.
+  * SHARPE: estimated (CAGR - risk-free)/volatility -> metrics.sharpe.
 
 v2 changes vs v1:
   * AUTO-DISCOVERS the universe at runtime from mfapi.in (open AMFI data) instead
@@ -165,13 +173,23 @@ def maxdd(series):
     return md
 def vol(series):
     s=stdev(monthly(series)); return None if s is None else s*(12**0.5)
+def ret_abs(series, days):
+    if not series: return None
+    ed,ev=series[-1]; sv=nav_before(series, ed-dt.timedelta(days=days))
+    return None if (not sv or sv<=0) else ev/sv-1
+def trailing(series):
+    return {"1m":ret_abs(series,30),"3m":ret_abs(series,91),"6m":ret_abs(series,182),
+            "1y":cagr(series,1),"2y":cagr(series,2),"3y":cagr(series,3),
+            "5y":cagr(series,5),"7y":cagr(series,7),"10y":cagr(series,10)}
 def metrics(series):
     r5=rolling(series,5)
     return {"cagr_3y":cagr(series,3),"cagr_5y":cagr(series,5),
       "roll5_min":(min(r5) if r5 else None),"roll5_avg":(sum(r5)/len(r5) if r5 else None),
       "roll5_pos_pct":(sum(1 for r in r5 if r>0)/len(r5) if r5 else None),
       "volatility":vol(series),"sortino":sortino(series),"max_drawdown":maxdd(series),
-      "history_days":(series[-1][0]-series[0][0]).days if len(series)>1 else 0}
+      "history_days":(series[-1][0]-series[0][0]).days if len(series)>1 else 0,
+      "sharpe":(lambda c5,v:((c5-RF)/v) if (c5 is not None and v) else None)(cagr(series,5),vol(series)),
+      "trailing":trailing(series)}
 
 # ---------- sanity gate ----------
 def data_ok(cat, m):
@@ -203,13 +221,26 @@ def score(funds):
     def col(k): return [f["metrics"].get(k) for f in funds]
     for f in funds:
         m=f["metrics"]; comp=w=0.0; f["rag"]={}
+        f["pctl"]={}
         for k,wt in WEIGHTS.items():
             p=pct_rank(m.get(k), col(k), higher=(k!="volatility"))
-            f["rag"][k]=rag(p); comp+=wt*p; w+=wt
+            f["rag"][k]=rag(p); f["pctl"][k]=round(p,3); comp+=wt*p; w+=wt
         f["score"]=round(100*comp/w,1) if w else None
     funds.sort(key=lambda f:(f["score"] is not None, f["score"] or 0), reverse=True)
     for i,f in enumerate(funds): f["rank"]=i+1
     return funds
+
+def spark_series(series, n=24, yrs=5):
+    """Downsampled growth curve rebased to 100 over the last `yrs` years (for a UI sparkline)."""
+    if not series: return []
+    ed=series[-1][0]; start=ed-dt.timedelta(days=int(365.25*yrs))
+    pts=[(d,v) for d,v in series if d>=start] or list(series)
+    if len(pts)<2: return []
+    base=pts[0][1]
+    if not base: return []
+    step=max(1,len(pts)//n); samp=pts[::step]
+    if samp[-1]!=pts[-1]: samp.append(pts[-1])
+    return [round(100.0*v/base,1) for _,v in samp]
 
 def _fetch_one(item):
     cat,code,name=item
@@ -219,7 +250,7 @@ def _fetch_one(item):
         if (dt.date.today()-s[-1][0]).days > STALE_DAYS:
             return (cat,None,name,"stale NAV (merged/renamed/dead scheme)")
         m=metrics(s); ok,why=data_ok(cat,m)
-        rec={"code":code,"name":name,"metrics":m,"status":status_for(name)}
+        rec={"code":code,"name":name,"metrics":m,"status":status_for(name),"spark":spark_series(s)}
         return (cat,(rec if ok else None),name,("" if ok else why))
     except Exception as e:
         return (cat,None,name,str(e)[:60])
@@ -246,7 +277,7 @@ def build():
     out={"generated":dt.datetime.utcnow().strftime("%Y-%m-%d %H:%M UTC"),
          "universe_entries_scanned":total,
          "status_checked":STATUS_CHECKED,
-         "source":"mfapi.in / AMFI open NAV data; whole-universe auto-discovery; metrics by rankings.py v3 (broadened category coverage)",
+         "source":"mfapi.in / AMFI open NAV data; whole-universe auto-discovery; metrics by rankings.py v5 (broadened categories + sparkline + percentiles + trailing returns + Sharpe)",
          "stale_after_days":90,"categories":{},"meta":{}}
     for cat in buckets:
         sc=score(results[cat])
