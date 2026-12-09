@@ -1,25 +1,30 @@
 #!/usr/bin/env python3
 """
-rankings.py  (v5)  —  WHOLE-UNIVERSE Indian mutual-fund ranking engine.
+rankings.py  (v6)  —  WHOLE-UNIVERSE Indian mutual-fund ranking engine
+                      + TIER-0 NEXT-ALPHA LENS (NAV-only, no new data feeds).
 
-v5 adds, on top of v3/v4:
-  * 20 categories covered (equity caps, hybrids, index variants, arbitrage, liquid)
-    so every fund you actually hold is scored dynamically.
-  * SPARKLINE: a per-fund 5y growth series (rebased to 100) -> "spark".
-  * PERCENTILES: per-metric percentile within category -> "pctl" (precise drivers).
-  * TRAILING RETURNS: 1m/3m/6m/1y/2y/3y/5y/7y/10y -> metrics.trailing.
-  * SHARPE: estimated (CAGR - risk-free)/volatility -> metrics.sharpe.
+v6 adds, on top of v5 (all computed from the same free AMFI/mfapi NAV history):
+  * FACTOR TILT (returns-based style analysis): each equity fund's monthly
+    excess-over-market return is regressed on the excess returns of Nifty
+    factor-index proxies (Momentum / Value / Quality / Low-Vol / Alpha) to infer
+    which factor the fund actually rides. -> metrics-level "factor".
+    NOTE: this is RETURNS-BASED INFERENCE, not holdings-based. It says what the
+    fund has *behaved* like, not what it holds. Honest by construction.
+  * FACTOR REGIME: which factor is leading now (trailing 1y/6m/3m of each proxy)
+    -> top-level "factor_regime". Leadership rotates by factor, so this flags the
+    prevailing regime, not a permanent winner.
+  * NEXT-ALPHA LENS per fund -> "lens":
+      - mean_reversion / bounce-back flag: strong long-term record (top tercile
+        rolling-5y) that has gone soft in the last 12m (mean reversion edge).
+      - persistent_laggard flag: bottom-quartile on BOTH rolling-5y and 5y CAGR
+        (the asymmetry edge -> weed, do not chase last year's winner).
+      - rides_regime flag: fund's inferred factor tilt == current factor leader.
+      - a plain-English "reasons" checklist for each flag (auditable, no magic).
+  The headline category "score"/"rank" is UNCHANGED; the lens is additive context.
 
-v2 changes vs v1:
-  * AUTO-DISCOVERS the universe at runtime from mfapi.in (open AMFI data) instead
-    of a hand-typed code list -> covers every Direct-Growth fund in each category,
-    and removes the "wrong hardcoded code" corruption entirely.
-  * DATA-SANITY GATE: rejects mismatched/IDCW series (e.g. an arbitrage fund
-    showing a 5-yr loss, or an "index" fund with ~0 volatility) instead of
-    silently scoring nonsense. Rejected funds are reported, not ranked.
-  * TIE-AWARE PERCENTILE: fixes the bug where a metric that's identical across
-    funds (e.g. roll5_pos_pct=1.0) dragged every score down. Constant metrics now
-    score neutrally instead of red-for-all.
+v5: 20 categories, sparkline, percentiles, trailing returns, Sharpe.
+v2: runtime universe auto-discovery from mfapi.in; data-sanity gate; tie-aware
+    percentile.
 
 Only Python standard library. Runs on GitHub Actions / Colab / local.
 """
@@ -37,6 +42,7 @@ TRIES      = 2         # attempts per request
 TRIM_DAYS  = 2600      # keep ~7 yrs of NAV for 5-yr metrics (speeds compute)
 STALE_DAYS = 45        # if latest NAV older than this -> merged/dead scheme, exclude
 PER_CAT_CAP= 50        # deep-score up to N per category (no serious fund sits below top 50)
+MIN_REG_M  = 18        # min overlapping months for a factor-tilt regression to be trusted
 
 # category -> (must contain ALL of, must contain NONE of)   [lower-case name match]
 CATEGORIES = {
@@ -68,6 +74,31 @@ CATEGORIES = {
 EXCLUDE_PLANWORDS = ["idcw","dividend","payout","reinvest","bonus","regular"]
 
 # ------------------------------------------------------------------
+# FACTOR PROXIES for returns-based style analysis (Tier-0 next-alpha lens).
+# All NSE single-factor indices are "Nifty ..."; we proxy each with the
+# longest-history Direct-Growth INDEX FUND tracking it, discovered at runtime.
+# These add a handful of extra NAV fetches; no new data source, no API keys.
+# ------------------------------------------------------------------
+FACTOR_PROXIES = {
+  "Momentum": (["nifty","momentum"], ["fof","fund of fund","etf"]),
+  "Value":    (["nifty","value"],    ["fof","fund of fund","etf","discovery"]),
+  "Quality":  (["nifty","quality"],  ["fof","fund of fund","etf"]),
+  "Low Vol":  (["nifty","low vol"],  ["fof","fund of fund","etf"]),
+  "Alpha":    (["nifty","alpha"],    ["fof","fund of fund","etf","low"]),
+}
+# broad-market baseline the factor excess is measured against
+MARKET_PROXY = (["nifty","500"], ["momentum","value","quality","alpha","low","equal",
+                                   "fof","fund of fund","etf","multicap","multi cap","next"])
+EQUITY_SKIP = ("Index", "Arbitrage", "Liquid")   # cats that get NO factor tilt (style is known/NA)
+
+# module-level handles the parallel workers read (threads share globals)
+_FEX = {}      # {factor: {(y,m): factor_excess_return}}
+_MKT = {}      # {(y,m): market_return}
+
+def is_factor_cat(cat):
+    return not any(k in cat for k in EQUITY_SKIP)
+
+# ------------------------------------------------------------------
 # LAYER 2 (manual truth): subscription-status override list.
 # "Is this fund open to fresh money?" is NOT in any free machine-readable feed,
 # so it is maintained BY HAND here. Any fund NOT listed defaults to "open".
@@ -97,7 +128,7 @@ def get_json(url, timeout=TIMEOUT, tries=TRIES):
     last=None
     for _ in range(tries):
         try:
-            req=Request(url, headers={"User-Agent":"rankings.py/2"})
+            req=Request(url, headers={"User-Agent":"rankings.py/6"})
             with urlopen(req, timeout=timeout) as r:
                 return json.loads(r.read().decode())
         except Exception as e:
@@ -116,7 +147,18 @@ def discover():
             if all(k in low for k in inc) and not any(k in low for k in exc):
                 buckets[cat].append((str(s.get("schemeCode")), name.split(" - ")[0].strip()))
                 break
-    return buckets, len(allschemes)
+    return buckets, len(allschemes), allschemes
+
+def _discover_matches(allschemes, inc, exc, cap=4):
+    out=[]
+    for s in allschemes:
+        name=(s.get("schemeName") or ""); low=norm(name)
+        if "direct" not in low or "growth" not in low: continue
+        if any(w in low for w in EXCLUDE_PLANWORDS): continue
+        if all(k in low for k in inc) and not any(k in low for k in exc):
+            out.append((str(s.get("schemeCode")), name.split(" - ")[0].strip()))
+        if len(out)>=cap: break
+    return out
 
 # ---------- NAV + metrics ----------
 def fetch_nav(code):
@@ -156,6 +198,15 @@ def monthly(series):
     bm={}
     for d,v in series: bm[(d.year,d.month)]=v
     ks=sorted(bm); return [bm[ks[i]]/bm[ks[i-1]]-1 for i in range(1,len(ks)) if bm[ks[i-1]]>0]
+def monthly_navmap(series):
+    bm={}
+    for d,v in series: bm[(d.year,d.month)]=v   # series sorted asc -> last NAV in month wins
+    return bm
+def monthly_rets_map(series):
+    bm=monthly_navmap(series); ks=sorted(bm); out={}
+    for i in range(1,len(ks)):
+        if bm[ks[i-1]]>0: out[ks[i]]=bm[ks[i]]/bm[ks[i-1]]-1
+    return out
 def stdev(xs):
     if len(xs)<2: return None
     m=sum(xs)/len(xs); return (sum((x-m)**2 for x in xs)/(len(xs)-1))**0.5
@@ -191,6 +242,54 @@ def metrics(series):
       "sharpe":(lambda c5,v:((c5-RF)/v) if (c5 is not None and v) else None)(cagr(series,5),vol(series)),
       "trailing":trailing(series)}
 
+# ---------- factor-tilt (returns-based style analysis) ----------
+def beta_corr(y_map, x_map):
+    """OLS beta of y on x and their correlation, over common months. NAV-only."""
+    common=sorted(set(y_map)&set(x_map))
+    if len(common)<MIN_REG_M: return None,None
+    xs=[x_map[k] for k in common]; ys=[y_map[k] for k in common]
+    n=len(xs); mx=sum(xs)/n; my=sum(ys)/n
+    sxx=sum((x-mx)**2 for x in xs)
+    if sxx<=0: return None,None
+    sxy=sum((xs[i]-mx)*(ys[i]-my) for i in range(n))
+    syy=sum((y-my)**2 for y in ys)
+    beta=sxy/sxx
+    corr=(sxy/((sxx*syy)**0.5)) if syy>0 else None
+    return beta, corr
+
+def excess_map(ret_map, mkt_map):
+    return {k: ret_map[k]-mkt_map[k] for k in ret_map if k in mkt_map}
+
+def fund_tilt(series):
+    """Infer factor tilt: regress fund excess-over-market on each factor's excess.
+    Reads module globals _FEX (factor excess maps) and _MKT (market returns)."""
+    if not _FEX or not _MKT: return None
+    fex=excess_map(monthly_rets_map(series), _MKT)
+    if len(fex)<MIN_REG_M: return None
+    betas={}; corrs={}
+    for fac,xmap in _FEX.items():
+        b,c=beta_corr(fex, xmap)
+        if b is not None:
+            betas[fac]=round(b,2); corrs[fac]=(round(c,2) if c is not None else None)
+    if not betas: return None
+    # dominant = largest positive beta that is also meaningfully correlated
+    cand=[(f,betas[f]) for f in betas if betas[f]>0.15 and (corrs.get(f) or 0)>=0.30]
+    dom=max(cand,key=lambda x:x[1])[0] if cand else "Blend"
+    return {"betas":betas,"corr":corrs,"dominant":dom}
+
+def factor_regime(fac_series):
+    """Which factor leads now. Ranked by trailing 1y of each proxy."""
+    rows=[]
+    for fac,s in fac_series.items():
+        rows.append({"factor":fac,
+                     "r3m":_r(ret_abs(s,91)),"r6m":_r(ret_abs(s,182)),
+                     "r1y":_r(cagr(s,1)),"r3y":_r(cagr(s,3))})
+    ranked=sorted([r for r in rows if r["r1y"] is not None],
+                  key=lambda r:r["r1y"], reverse=True)
+    leader=ranked[0]["factor"] if ranked else None
+    return leader, ranked
+def _r(x,n=4): return None if x is None else round(x,n)
+
 # ---------- sanity gate ----------
 def data_ok(cat, m):
     if m["history_days"] < 400: return False, "insufficient history"
@@ -217,7 +316,7 @@ def pct_rank(val, arr, higher=True):
     return (worse+0.5*ties)/len(vals)
 def rag(p): return "na" if p is None else ("green" if p>=0.66 else ("amber" if p>=0.33 else "red"))
 WEIGHTS={"roll5_avg":.20,"roll5_min":.15,"roll5_pos_pct":.10,"sortino":.20,"max_drawdown":.15,"cagr_5y":.12,"volatility":.08}
-def score(funds):
+def score(funds, regime_leader=None):
     def col(k): return [f["metrics"].get(k) for f in funds]
     for f in funds:
         m=f["metrics"]; comp=w=0.0; f["rag"]={}
@@ -228,7 +327,41 @@ def score(funds):
         f["score"]=round(100*comp/w,1) if w else None
     funds.sort(key=lambda f:(f["score"] is not None, f["score"] or 0), reverse=True)
     for i,f in enumerate(funds): f["rank"]=i+1
+    add_lens(funds, regime_leader)
     return funds
+
+def add_lens(funds, regime_leader):
+    """Tier-0 next-alpha lens: additive flags + plain-English reasons. No new score."""
+    tr1=[(f["metrics"].get("trailing") or {}).get("1y") for f in funds]
+    for f in funds:
+        p=f.get("pctl",{}); m=f["metrics"]
+        lt=p.get("roll5_avg",0.5)                                   # long-term strength pctl
+        rc=pct_rank((m.get("trailing") or {}).get("1y"), tr1, higher=True)  # recent (1y) pctl
+        cons=p.get("roll5_pos_pct",0.5); downs=p.get("sortino",0.5)
+        mean_rev = lt>=0.66 and rc<=0.50
+        laggard  = p.get("roll5_avg",1)<=0.25 and p.get("cagr_5y",1)<=0.25
+        reasons=[]; flags=[]
+        if mean_rev:
+            flags.append("bounceback")
+            reasons.append("Strong long-term record (top third on rolling-5y) but soft last 12m — mean-reversion / bounce-back candidate.")
+        if laggard:
+            flags.append("laggard")
+            reasons.append("Bottom quartile on BOTH rolling-5y and 5y CAGR — persistent laggard; candidate to weed, not to hold hoping for a turnaround.")
+        if cons>=0.66:
+            reasons.append("Positive in %d%% of rolling-5y windows — top-third consistency."%round((m.get("roll5_pos_pct") or 0)*100))
+        if downs>=0.66:
+            reasons.append("Top-third downside protection (Sortino) — losses cushioned better than peers.")
+        rides=False
+        fac=f.get("factor")
+        if fac and fac.get("dominant") not in (None,"Blend"):
+            d=fac["dominant"]
+            reasons.append("Returns-based tilt: %s (β=%.2f vs market excess) — behaves like a %s fund."%(d,fac["betas"].get(d,0.0),d.lower()))
+            if regime_leader and d==regime_leader:
+                rides=True; flags.append("regime")
+                reasons.append("Its %s tilt matches the current factor leader — riding the prevailing regime (regimes rotate; not a permanent edge)."%d)
+        f["lens"]={"flags":flags,"reasons":reasons,
+                   "longterm_pctl":round(lt,2),"recent_pctl":round(rc,2),
+                   "mean_reversion":mean_rev,"persistent_laggard":laggard,"rides_regime":rides}
 
 def spark_series(series, n=24, yrs=5):
     """Downsampled growth curve rebased to 100 over the last `yrs` years (for a UI sparkline)."""
@@ -251,13 +384,51 @@ def _fetch_one(item):
             return (cat,None,name,"stale NAV (merged/renamed/dead scheme)")
         m=metrics(s); ok,why=data_ok(cat,m)
         rec={"code":code,"name":name,"metrics":m,"status":status_for(name),"spark":spark_series(s)}
+        rec["factor"]=fund_tilt(s) if is_factor_cat(cat) else None
         return (cat,(rec if ok else None),name,("" if ok else why))
     except Exception as e:
         return (cat,None,name,str(e)[:60])
 
+# ---------- factor proxy loading ----------
+def _best_proxy(cands):
+    best=None
+    for code,name in cands:
+        try:
+            s=fetch_nav(code)
+            if len(s)<250: continue
+            if (dt.date.today()-s[-1][0]).days>STALE_DAYS: continue
+            hd=(s[-1][0]-s[0][0]).days
+            if best is None or hd>best[0]: best=(hd,s,name,code)
+        except Exception: continue
+    return best  # (history_days, series, name, code) or None
+
+def load_factor_proxies(allschemes):
+    fac_series={}; fac_names={}
+    for fac,(inc,exc) in FACTOR_PROXIES.items():
+        b=_best_proxy(_discover_matches(allschemes,inc,exc))
+        if b: fac_series[fac]=b[1]; fac_names[fac]=b[2]
+    mb=_best_proxy(_discover_matches(allschemes,*MARKET_PROXY))
+    mkt_series=mb[1] if mb else None; mkt_name=mb[2] if mb else None
+    return fac_series, fac_names, mkt_series, mkt_name
+
 def build():
+    global _FEX,_MKT
     t0=time.time()
-    buckets, total = discover()
+    buckets, total, allschemes = discover()
+
+    # ---- Tier-0: load factor proxies, build excess maps, read the regime ----
+    fac_series, fac_names, mkt_series, mkt_name = load_factor_proxies(allschemes)
+    regime_leader, regime_rows = (None, [])
+    if mkt_series and fac_series:
+        _MKT = monthly_rets_map(mkt_series)
+        _FEX = {f: excess_map(monthly_rets_map(s), _MKT) for f,s in fac_series.items()}
+        regime_leader, regime_rows = factor_regime(fac_series)
+        print("factor proxies: %s | market=%s | regime leader=%s"
+              %(", ".join("%s<%s>"%(f,fac_names[f]) for f in fac_series), mkt_name, regime_leader),
+              file=sys.stderr)
+    else:
+        print("WARN: factor/market proxy not found -> lens runs without factor tilt",file=sys.stderr)
+
     tasks=[]; discovered={}
     for cat, funds in buckets.items():
         seen=set(); cand=[]
@@ -277,15 +448,24 @@ def build():
     out={"generated":dt.datetime.utcnow().strftime("%Y-%m-%d %H:%M UTC"),
          "universe_entries_scanned":total,
          "status_checked":STATUS_CHECKED,
-         "source":"mfapi.in / AMFI open NAV data; whole-universe auto-discovery; metrics by rankings.py v5 (broadened categories + sparkline + percentiles + trailing returns + Sharpe)",
-         "stale_after_days":90,"categories":{},"meta":{}}
+         "source":"mfapi.in / AMFI open NAV data; whole-universe auto-discovery; metrics by rankings.py v6 (broadened categories + sparkline + percentiles + trailing returns + Sharpe + Tier-0 next-alpha lens: returns-based factor tilt, factor regime, mean-reversion + persistent-laggard flags)",
+         "stale_after_days":90,
+         "factor_regime":{
+            "as_of":dt.date.today().isoformat(),
+            "leader":regime_leader,
+            "ranked":regime_rows,
+            "proxies":fac_names,
+            "market_proxy":mkt_name,
+            "method":"Returns-based (NAV-only) style inference: each fund's monthly excess-over-market return regressed on each Nifty factor-index proxy's excess. Behaviour, not holdings. Leadership rotates by regime."
+         },
+         "categories":{},"meta":{}}
     for cat in buckets:
-        sc=score(results[cat])
+        sc=score(results[cat], regime_leader)
         out["categories"][cat]=sc
         out["meta"][cat]={"discovered":discovered[cat],"scored":len(sc),
                           "flagged":len(flagged[cat]),"flagged_detail":flagged[cat][:8]}
         print("%-16s discovered=%d scored=%d flagged=%d"%(cat,discovered[cat],len(sc),len(flagged[cat])),file=sys.stderr)
     with open("rankings.json","w") as f: json.dump(out,f,indent=1,default=str)
-    print("done in %.1fs; scanned %d entries"%(time.time()-t0,total))
+    print("done in %.1fs; scanned %d entries; regime leader=%s"%(time.time()-t0,total,regime_leader))
 
 if __name__=="__main__": build()
