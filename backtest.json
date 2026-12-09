@@ -1,0 +1,70 @@
+{
+ "generated": "2026-12-09 14:48 UTC",
+ "params": {
+  "fwd_years": 3,
+  "step_days": 182,
+  "min_history_days": 2000,
+  "categories": [
+   "Large Cap",
+   "Large & Mid Cap",
+   "Flexi Cap",
+   "Multi Cap",
+   "Mid Cap",
+   "Small Cap",
+   "Focused",
+   "Value",
+   "ELSS"
+  ],
+  "eval_points": 0
+ },
+ "method": "Point-in-time: at each date T, rank each category's funds using ONLY NAV<=T, then measure the forward 3-year return (NAV>T). Excess = a fund's forward return minus its cohort's median that same period, which strips out market timing and isolates selection.",
+ "survivorship_caveat": "mfapi lists only surviving schemes, so dead/merged funds are absent. This biases EVERY bucket upward; read the SPREAD between buckets, not absolute levels.",
+ "results": {},
+ "by_category": {
+  "Large Cap": {
+   "verdict": "untested",
+   "edge_pct": null,
+   "n": 0
+  },
+  "Large & Mid Cap": {
+   "verdict": "untested",
+   "edge_pct": null,
+   "n": 0
+  },
+  "Flexi Cap": {
+   "verdict": "untested",
+   "edge_pct": null,
+   "n": 0
+  },
+  "Multi Cap": {
+   "verdict": "untested",
+   "edge_pct": null,
+   "n": 0
+  },
+  "Mid Cap": {
+   "verdict": "untested",
+   "edge_pct": null,
+   "n": 0
+  },
+  "Small Cap": {
+   "verdict": "untested",
+   "edge_pct": null,
+   "n": 0
+  },
+  "Focused": {
+   "verdict": "untested",
+   "edge_pct": null,
+   "n": 0
+  },
+  "Value": {
+   "verdict": "untested",
+   "edge_pct": null,
+   "n": 0
+  },
+  "ELSS": {
+   "verdict": "untested",
+   "edge_pct": null,
+   "n": 0
+  }
+ }
+}
