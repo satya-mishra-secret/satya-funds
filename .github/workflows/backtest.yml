@@ -1,19 +1,18 @@
 # .github/workflows/backtest.yml
-# One-click "does the lens actually work?" test.
-# HOW TO RUN IT (no command line needed):
-#   1. In your GitHub repo, click the "Actions" tab at the top.
-#   2. On the left, click "Next-Alpha Backtest".
-#   3. Click the grey "Run workflow" button on the right -> "Run workflow".
-#   4. Wait ~2-3 minutes (a green tick appears when done).
-#   5. Come back to the engine, open the Playbook tab, and reload your feed.
+# "Does the lens actually work?" test.
+# Now runs AUTOMATICALLY on the 1st of every month, AND you can still run it by hand
+# (Actions tab -> Next-Alpha Backtest -> Run workflow).
 # It saves the results into backtest.json in your repo; the engine reads that file.
+#
+# Why monthly, not weekly like the feed? The backtest replays ~10 years of history across
+# many dates, so it is heavier; and the signals it measures barely move week-to-week, so a
+# monthly refresh is plenty. (Change the cron below if you want it more/less often.)
 name: Next-Alpha Backtest
 
 on:
-  workflow_dispatch:        # this is what gives you the manual "Run workflow" button
-  # Optional: uncomment the next two lines to also run it automatically on the 1st of each month.
-  # schedule:
-  #   - cron: "0 2 1 * *"
+  workflow_dispatch:        # keeps the manual "Run workflow" button
+  schedule:
+    - cron: "0 2 1 * *"     # 02:00 UTC (07:30 IST) on the 1st of each month
 
 permissions:
   contents: write           # lets the job save backtest.json back to your repo
