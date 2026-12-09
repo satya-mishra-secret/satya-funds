@@ -1,7 +1,26 @@
 #!/usr/bin/env python3
 """
-rankings.py  (v6)  —  WHOLE-UNIVERSE Indian mutual-fund ranking engine
-                      + TIER-0 NEXT-ALPHA LENS (NAV-only, no new data feeds).
+rankings.py  (v7)  —  WHOLE-UNIVERSE Indian mutual-fund ranking engine
+                      + TIER-0 NEXT-ALPHA LENS (NAV-only)
+                      + TIER-1 COST & CAPACITY (free expense-ratio + AUM).
+
+v7 adds, on top of v6 (still free, no API keys):
+  * EXPENSE RATIO (TER) + AUM per fund -> "expense_ratio", "aum".
+    Source join: AMFI's free NAVAll.txt gives {AMFI scheme code -> ISIN}; the ISIN
+    is then looked up on Kuvera's free, no-auth API (captnemo mirror as fallback).
+    mfapi scheme codes ARE AMFI codes, so the join is exact. Fully OPTIONAL
+    (ENRICH_COST) and DEGRADES GRACEFULLY: if a source is down or a field is
+    missing, the value stays null and the Tier-0 lens is unaffected. The extractor
+    is tolerant of field-name variants and validates ranges (no guessed numbers).
+  * COST RANK within category -> "cost_pctl" (lower TER = better); cost is one of
+    the few robust predictors of future net return.
+  * CAPACITY WATCH for Small/Mid Cap -> "aum_pctl" + a lens flag when a fund's AUM
+    sits in the top fifth of its category (a very large small/mid-cap fund can
+    struggle to deploy into smaller stocks). RELATIVE within category -> no
+    invented rupee threshold.
+  NOTE: on the FIRST GitHub Actions run, check the stderr "cost/AUM enriched"
+  line + sample; if Kuvera changed a field name, widen the key lists in
+  _extract_cost (nothing is fabricated in the meantime, values just show blank).
 
 v6 adds, on top of v5 (all computed from the same free AMFI/mfapi NAV history):
   * FACTOR TILT (returns-based style analysis): each equity fund's monthly
@@ -43,6 +62,14 @@ TRIM_DAYS  = 2600      # keep ~7 yrs of NAV for 5-yr metrics (speeds compute)
 STALE_DAYS = 45        # if latest NAV older than this -> merged/dead scheme, exclude
 PER_CAT_CAP= 50        # deep-score up to N per category (no serious fund sits below top 50)
 MIN_REG_M  = 18        # min overlapping months for a factor-tilt regression to be trusted
+
+# --- Tier-1: cost (expense ratio) + capacity (AUM). Free, no API key. ---
+ENRICH_COST  = True    # set False to skip Tier-1 entirely (reverts to pure Tier-0)
+AMFI_NAVALL  = "https://www.amfiindia.com/spages/NAVAll.txt"          # free: code <-> ISIN
+KUVERA_ONE   = "https://api.kuvera.in/mf/api/v5/fund_schemes/%s.json" # free, no auth: by ISIN
+KUVERA_MIRROR= "https://mf.captnemo.in/kuvera/%s"                     # free mirror fallback
+COST_WORKERS = 8       # parallel cost lookups
+CAP_CATS     = ("Small Cap", "Mid Cap")   # categories where large AUM is a capacity drag
 
 # category -> (must contain ALL of, must contain NONE of)   [lower-case name match]
 CATEGORIES = {
@@ -290,6 +317,88 @@ def factor_regime(fac_series):
     return leader, ranked
 def _r(x,n=4): return None if x is None else round(x,n)
 
+# ---------- Tier-1: cost (expense ratio) + capacity (AUM) ----------
+def amfi_isin_map():
+    """Build {AMFI scheme code -> growth ISIN} from AMFI's free NAVAll.txt.
+    Format per line: Code;ISIN-Growth/Payout;ISIN-Reinvest;Name;NAV;Date (semicolon)."""
+    try:
+        req=Request(AMFI_NAVALL, headers={"User-Agent":"rankings.py/7"})
+        with urlopen(req, timeout=30) as r:
+            txt=r.read().decode("utf-8","ignore")
+    except Exception as e:
+        print("AMFI NAVAll fetch failed -> cost/AUM skipped:",str(e)[:80],file=sys.stderr)
+        return {}
+    out={}
+    for line in txt.splitlines():
+        parts=line.split(";")
+        if len(parts)<6: continue
+        code=parts[0].strip()
+        if not code.isdigit(): continue
+        isin=(parts[1].strip() or parts[2].strip()).upper()
+        if isin.startswith("INF"): out[code]=isin
+    return out
+
+def _num(x):
+    try:
+        if x is None: return None
+        if isinstance(x,(int,float)): return float(x)
+        s=str(x).replace(",","").replace("%","").strip()
+        return float(s) if s not in ("","-","NA","N/A","null","None") else None
+    except Exception:
+        return None
+
+def _extract_cost(obj):
+    """Pull (expense_ratio %, aum crore) from a Kuvera-style record. Tolerant of key
+    names + validated ranges, so a changed/odd field yields None (never a fake number)."""
+    if isinstance(obj,list): obj=(obj[0] if obj else {})
+    if not isinstance(obj,dict): return None,None
+    er=None
+    for k in ("expense_ratio","expenseRatio","ter","expense","total_expense_ratio"):
+        if k in obj:
+            v=_num(obj[k])
+            if v is not None: er=v; break
+    aum=None
+    for k in ("aum","AUM","fund_aum","total_aum","fundAum","aum_in_crores"):
+        if k in obj:
+            v=_num(obj[k])
+            if v is not None: aum=v; break
+    if er is not None and not (0.0 < er < 4.0): er=None       # TER sanity: 0-4%
+    if aum is not None and aum <= 0: aum=None
+    return er, aum
+
+def fetch_cost(isin):
+    for url in (KUVERA_ONE % isin, KUVERA_MIRROR % isin):
+        try:
+            j=get_json(url, timeout=12, tries=1)
+            er,aum=_extract_cost(j)
+            if er is not None or aum is not None: return er,aum
+        except Exception:
+            continue
+    return None,None
+
+def enrich_cost(results, isin_map):
+    """Attach expense_ratio + aum to every scored fund (best-effort, parallel)."""
+    recs=[r for cat in results for r in results[cat]]
+    def work(r):
+        isin=isin_map.get(str(r.get("code")))
+        if not isin: return (r,None,None,None)
+        er,aum=fetch_cost(isin)
+        return (r,er,aum,isin)
+    got=0
+    with ThreadPoolExecutor(max_workers=COST_WORKERS) as ex:
+        for r,er,aum,isin in ex.map(work, recs):
+            r["isin"]=isin; r["expense_ratio"]=er; r["aum"]=aum
+            if er is not None or aum is not None: got+=1
+    print("cost/AUM enriched: %d/%d scored funds carry TER or AUM"%(got,len(recs)),file=sys.stderr)
+    for s in [r for r in recs if r.get("expense_ratio") is not None][:3]:
+        print("  sample -> %-40s TER=%s  AUM(cr)=%s"%(s["name"][:40],s.get("expense_ratio"),s.get("aum")),file=sys.stderr)
+    return got
+
+def _fmtcr(v):
+    if v is None: return "—"
+    try: return ("%.0f"%v) if v>=100 else ("%.1f"%v)
+    except Exception: return str(v)
+
 # ---------- sanity gate ----------
 def data_ok(cat, m):
     if m["history_days"] < 400: return False, "insufficient history"
@@ -312,11 +421,13 @@ def data_ok(cat, m):
 def pct_rank(val, arr, higher=True):
     vals=[x for x in arr if x is not None]
     if val is None or len(vals)<2: return 0.5
-    worse=sum(1 for x in vals if (x<val)==higher); ties=sum(1 for x in vals if x==val)
+    # fraction of peers this value beats, +half credit for ties -> always in [0,1]
+    worse=sum(1 for x in vals if (x<val if higher else x>val))
+    ties=sum(1 for x in vals if x==val)
     return (worse+0.5*ties)/len(vals)
 def rag(p): return "na" if p is None else ("green" if p>=0.66 else ("amber" if p>=0.33 else "red"))
 WEIGHTS={"roll5_avg":.20,"roll5_min":.15,"roll5_pos_pct":.10,"sortino":.20,"max_drawdown":.15,"cagr_5y":.12,"volatility":.08}
-def score(funds, regime_leader=None):
+def score(funds, regime_leader=None, cat=""):
     def col(k): return [f["metrics"].get(k) for f in funds]
     for f in funds:
         m=f["metrics"]; comp=w=0.0; f["rag"]={}
@@ -327,12 +438,14 @@ def score(funds, regime_leader=None):
         f["score"]=round(100*comp/w,1) if w else None
     funds.sort(key=lambda f:(f["score"] is not None, f["score"] or 0), reverse=True)
     for i,f in enumerate(funds): f["rank"]=i+1
-    add_lens(funds, regime_leader)
+    add_lens(funds, regime_leader, cat)
     return funds
 
-def add_lens(funds, regime_leader):
-    """Tier-0 next-alpha lens: additive flags + plain-English reasons. No new score."""
+def add_lens(funds, regime_leader, cat=""):
+    """Tier-0 lens (+ Tier-1 cost/capacity): additive flags + reasons. No new score."""
     tr1=[(f["metrics"].get("trailing") or {}).get("1y") for f in funds]
+    terv=[f.get("expense_ratio") for f in funds]; hasTER=any(x is not None for x in terv)
+    aumv=[f.get("aum") for f in funds];           hasAUM=any(x is not None for x in aumv)
     for f in funds:
         p=f.get("pctl",{}); m=f["metrics"]
         lt=p.get("roll5_avg",0.5)                                   # long-term strength pctl
@@ -359,9 +472,26 @@ def add_lens(funds, regime_leader):
             if regime_leader and d==regime_leader:
                 rides=True; flags.append("regime")
                 reasons.append("Its %s tilt matches the current factor leader — riding the prevailing regime (regimes rotate; not a permanent edge)."%d)
+        # --- Tier-1: cost + capacity ---
+        cost_pctl=None; aum_pctl=None; cap_watch=False
+        er=f.get("expense_ratio")
+        if hasTER and er is not None:
+            cost_pctl=round(pct_rank(er, terv, higher=False),2)   # lower TER -> higher pctl
+            if cost_pctl>=0.66:
+                flags.append("lowcost"); reasons.append("Low cost — expense ratio %.2f%% is among the cheapest third of its category; cost is one of the few reliable predictors of future net return."%er)
+            elif cost_pctl<=0.33:
+                flags.append("highcost"); reasons.append("High cost — expense ratio %.2f%% is among the priciest third; the fee is a direct, compounding drag on net return."%er)
+        au=f.get("aum")
+        if hasAUM and au is not None and cat in CAP_CATS:
+            aum_pctl=round(pct_rank(au, aumv, higher=True),2)     # bigger AUM -> higher pctl
+            if aum_pctl>=0.80:
+                cap_watch=True; flags.append("capacity"); reasons.append("Large for its category — AUM ₹%s cr is in the top fifth of %s funds; very large small/mid-cap funds can struggle to deploy into smaller stocks (capacity drag)."%(_fmtcr(au),cat))
+        if cost_pctl is not None: f["cost_pctl"]=cost_pctl
+        if aum_pctl is not None:  f["aum_pctl"]=aum_pctl
         f["lens"]={"flags":flags,"reasons":reasons,
                    "longterm_pctl":round(lt,2),"recent_pctl":round(rc,2),
-                   "mean_reversion":mean_rev,"persistent_laggard":laggard,"rides_regime":rides}
+                   "mean_reversion":mean_rev,"persistent_laggard":laggard,"rides_regime":rides,
+                   "capacity_watch":cap_watch}
 
 def spark_series(series, n=24, yrs=5):
     """Downsampled growth curve rebased to 100 over the last `yrs` years (for a UI sparkline)."""
@@ -445,10 +575,18 @@ def build():
             if rec is not None: results[cat].append(rec)
             elif why not in ("short",""): flagged[cat].append({"name":name,"why":why})
 
+    # ---- Tier-1: enrich with expense ratio + AUM (free; graceful if unavailable) ----
+    cost_got=0
+    if ENRICH_COST:
+        isin_map=amfi_isin_map()
+        print("AMFI ISIN map: %d codes"%len(isin_map),file=sys.stderr)
+        if isin_map: cost_got=enrich_cost(results, isin_map)
+
     out={"generated":dt.datetime.utcnow().strftime("%Y-%m-%d %H:%M UTC"),
          "universe_entries_scanned":total,
          "status_checked":STATUS_CHECKED,
-         "source":"mfapi.in / AMFI open NAV data; whole-universe auto-discovery; metrics by rankings.py v6 (broadened categories + sparkline + percentiles + trailing returns + Sharpe + Tier-0 next-alpha lens: returns-based factor tilt, factor regime, mean-reversion + persistent-laggard flags)",
+         "source":"mfapi.in / AMFI open NAV data + Kuvera (free) for expense ratio & AUM; whole-universe auto-discovery; metrics by rankings.py v7 (categories + sparkline + percentiles + trailing + Sharpe + Tier-0 next-alpha lens: factor tilt/regime, mean-reversion, laggard-weeder + Tier-1 cost rank & capacity watch)",
+         "cost_enriched":cost_got,
          "stale_after_days":90,
          "factor_regime":{
             "as_of":dt.date.today().isoformat(),
@@ -460,7 +598,7 @@ def build():
          },
          "categories":{},"meta":{}}
     for cat in buckets:
-        sc=score(results[cat], regime_leader)
+        sc=score(results[cat], regime_leader, cat)
         out["categories"][cat]=sc
         out["meta"][cat]={"discovered":discovered[cat],"scored":len(sc),
                           "flagged":len(flagged[cat]),"flagged_detail":flagged[cat][:8]}
