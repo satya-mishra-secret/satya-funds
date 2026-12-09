@@ -1,8 +1,29 @@
 #!/usr/bin/env python3
 """
-rankings.py  (v7)  —  WHOLE-UNIVERSE Indian mutual-fund ranking engine
+rankings.py  (v9)  —  WHOLE-UNIVERSE Indian mutual-fund ranking engine
                       + TIER-0 NEXT-ALPHA LENS (NAV-only)
-                      + TIER-1 COST & CAPACITY (free expense-ratio + AUM).
+                      + TIER-1 COST & CAPACITY (free expense-ratio + AUM)
+                      + POINT-IN-TIME BACKTEST (`python rankings.py backtest`)
+                      + PER-CATEGORY CONFIDENCE (backtest.json "by_category").
+
+v9 adds, to the backtest: a per-category confidence verdict (strong / moderate / weak /
+untested) based on how much the lens's top-quartile beat its cohort IN THAT CATEGORY.
+Written to backtest.json under "by_category" so the engine's merged Decision Surface can
+badge each sleeve and mute the lens where history shows no edge.
+
+v8 adds:
+  * BACKTEST (`python rankings.py backtest` -> backtest.json + console table): a strict
+    point-in-time test of whether the lens predicts forward returns out of sample. At each
+    past date it ranks funds using only NAV up to that date, then measures the forward
+    3-year return of the top-quartile / bounce-back / laggard buckets vs the cohort median.
+    Honest about survivorship bias (dead funds absent -> read the SPREAD, not the level).
+  * PERSISTENCE made rigorous: a "persistent laggard" now needs to be below the category
+    median at 1y, 3y AND 5y and bottom-quartile on rolling-5y (weak at every horizon over
+    4y+, not one bad year) -- was just bottom-quartile on two 5y measures.
+  * BOUNCE-BACK is now COST-GATED: a cheap fund in a slump is flagged a higher-quality
+    bounce-back; an expensive one is down-weighted (its lag may be the fee, not a dip).
+  * Fixes a latent bug in pct_rank for the "lower-is-better" direction (affected volatility
+    and now cost) that could push a percentile above 1.0.
 
 v7 adds, on top of v6 (still free, no API keys):
   * EXPENSE RATIO (TER) + AUM per fund -> "expense_ratio", "aum".
@@ -441,57 +462,72 @@ def score(funds, regime_leader=None, cat=""):
     add_lens(funds, regime_leader, cat)
     return funds
 
+def _median(a):
+    v=sorted(x for x in a if x is not None); n=len(v)
+    if n==0: return None
+    return v[n//2] if n%2 else (v[n//2-1]+v[n//2])/2.0
+
 def add_lens(funds, regime_leader, cat=""):
     """Tier-0 lens (+ Tier-1 cost/capacity): additive flags + reasons. No new score."""
-    tr1=[(f["metrics"].get("trailing") or {}).get("1y") for f in funds]
+    def tcol(k): return [((f["metrics"].get("trailing") or {}).get(k)) for f in funds]
+    tr1=tcol("1y"); tr3=tcol("3y"); tr5=tcol("5y")
+    med1=_median(tr1); med3=_median(tr3); med5=_median(tr5)
     terv=[f.get("expense_ratio") for f in funds]; hasTER=any(x is not None for x in terv)
     aumv=[f.get("aum") for f in funds];           hasAUM=any(x is not None for x in aumv)
+    below=lambda v,med:(v is not None and med is not None and v<med)
     for f in funds:
-        p=f.get("pctl",{}); m=f["metrics"]
+        p=f.get("pctl",{}); m=f["metrics"]; tr=(m.get("trailing") or {})
         lt=p.get("roll5_avg",0.5)                                   # long-term strength pctl
-        rc=pct_rank((m.get("trailing") or {}).get("1y"), tr1, higher=True)  # recent (1y) pctl
+        rc=pct_rank(tr.get("1y"), tr1, higher=True)                 # recent (1y) pctl
         cons=p.get("roll5_pos_pct",0.5); downs=p.get("sortino",0.5)
-        mean_rev = lt>=0.66 and rc<=0.50
-        laggard  = p.get("roll5_avg",1)<=0.25 and p.get("cagr_5y",1)<=0.25
+        er=f.get("expense_ratio"); cost_pctl=None
+        if hasTER and er is not None: cost_pctl=round(pct_rank(er, terv, higher=False),2)
         reasons=[]; flags=[]
+        # --- mean reversion / bounce-back (cost-gated: cheap lag > expensive lag) ---
+        mean_rev = lt>=0.66 and rc<=0.50
         if mean_rev:
             flags.append("bounceback")
             reasons.append("Strong long-term record (top third on rolling-5y) but soft last 12m — mean-reversion / bounce-back candidate.")
+            if cost_pctl is not None and cost_pctl>=0.50:
+                reasons.append("...and it is cheap (TER %.2f%%), so the recent lag is more likely a temporary dip than a permanent fee drag — a higher-quality bounce-back."%er)
+            elif cost_pctl is not None and cost_pctl<=0.33:
+                reasons.append("...but it is expensive (TER %.2f%%); some of the lag may be the fee, not a temporary dip, so treat the bounce-back as weaker (gross skill persists, net returns are eroded by cost)."%er)
+        # --- persistent laggard: weak across EVERY horizon, not one bad year ---
+        hw=sum(1 for v,md in ((tr.get("1y"),med1),(tr.get("3y"),med3),(tr.get("5y"),med5)) if below(v,md))
+        has4y=(m.get("history_days",0)>=1460)
+        laggard = has4y and hw>=3 and p.get("roll5_avg",1)<=0.25
         if laggard:
             flags.append("laggard")
-            reasons.append("Bottom quartile on BOTH rolling-5y and 5y CAGR — persistent laggard; candidate to weed, not to hold hoping for a turnaround.")
+            reasons.append("Below the category median at 1y, 3y AND 5y, and bottom quartile on rolling-5y consistency — a persistent laggard (weak at every horizon over 4y+, not one bad year). Candidate to weed, not to hold for a turnaround.")
         if cons>=0.66:
             reasons.append("Positive in %d%% of rolling-5y windows — top-third consistency."%round((m.get("roll5_pos_pct") or 0)*100))
         if downs>=0.66:
             reasons.append("Top-third downside protection (Sortino) — losses cushioned better than peers.")
-        rides=False
-        fac=f.get("factor")
+        # --- factor tilt / regime ---
+        rides=False; fac=f.get("factor")
         if fac and fac.get("dominant") not in (None,"Blend"):
             d=fac["dominant"]
             reasons.append("Returns-based tilt: %s (β=%.2f vs market excess) — behaves like a %s fund."%(d,fac["betas"].get(d,0.0),d.lower()))
             if regime_leader and d==regime_leader:
                 rides=True; flags.append("regime")
                 reasons.append("Its %s tilt matches the current factor leader — riding the prevailing regime (regimes rotate; not a permanent edge)."%d)
-        # --- Tier-1: cost + capacity ---
-        cost_pctl=None; aum_pctl=None; cap_watch=False
-        er=f.get("expense_ratio")
-        if hasTER and er is not None:
-            cost_pctl=round(pct_rank(er, terv, higher=False),2)   # lower TER -> higher pctl
+        # --- Tier-1: cost + capacity flags ---
+        if cost_pctl is not None:
             if cost_pctl>=0.66:
                 flags.append("lowcost"); reasons.append("Low cost — expense ratio %.2f%% is among the cheapest third of its category; cost is one of the few reliable predictors of future net return."%er)
             elif cost_pctl<=0.33:
                 flags.append("highcost"); reasons.append("High cost — expense ratio %.2f%% is among the priciest third; the fee is a direct, compounding drag on net return."%er)
-        au=f.get("aum")
+        aum_pctl=None; cap_watch=False; au=f.get("aum")
         if hasAUM and au is not None and cat in CAP_CATS:
-            aum_pctl=round(pct_rank(au, aumv, higher=True),2)     # bigger AUM -> higher pctl
+            aum_pctl=round(pct_rank(au, aumv, higher=True),2)
             if aum_pctl>=0.80:
-                cap_watch=True; flags.append("capacity"); reasons.append("Large for its category — AUM ₹%s cr is in the top fifth of %s funds; very large small/mid-cap funds can struggle to deploy into smaller stocks (capacity drag)."%(_fmtcr(au),cat))
+                cap_watch=True; flags.append("capacity"); reasons.append("Large for its category — AUM ₹%s cr is in the top fifth of %s funds; very large small/mid-cap funds can struggle to deploy into smaller stocks (capacity drag). Cross-check its subscription status too: AMCs often cap or close a fund once capacity bites."%(_fmtcr(au),cat))
         if cost_pctl is not None: f["cost_pctl"]=cost_pctl
         if aum_pctl is not None:  f["aum_pctl"]=aum_pctl
         f["lens"]={"flags":flags,"reasons":reasons,
                    "longterm_pctl":round(lt,2),"recent_pctl":round(rc,2),
                    "mean_reversion":mean_rev,"persistent_laggard":laggard,"rides_regime":rides,
-                   "capacity_watch":cap_watch}
+                   "capacity_watch":cap_watch,"horizons_weak":hw}
 
 def spark_series(series, n=24, yrs=5):
     """Downsampled growth curve rebased to 100 over the last `yrs` years (for a UI sparkline)."""
@@ -606,4 +642,142 @@ def build():
     with open("rankings.json","w") as f: json.dump(out,f,indent=1,default=str)
     print("done in %.1fs; scanned %d entries; regime leader=%s"%(time.time()-t0,total,regime_leader))
 
-if __name__=="__main__": build()
+# ================= POINT-IN-TIME BACKTEST =================
+# "Does the lens actually predict forward returns, out of sample?"
+# At each past date T we rank a category's funds using ONLY NAV <= T (no look-ahead),
+# then measure each fund's forward BT_FWD_YEARS return from NAV AFTER T. We report the
+# forward return of the top-quartile / bounce-back / laggard buckets vs the cohort median.
+# HONEST LIMIT: mfapi lists only SURVIVING schemes, so dead/merged funds are missing ->
+# every bucket is biased upward. Read the SPREAD between buckets, not the absolute level.
+BT_CATS       = ["Large Cap","Large & Mid Cap","Flexi Cap","Multi Cap","Mid Cap",
+                 "Small Cap","Focused","Value","ELSS"]
+BT_FWD_YEARS  = 3        # forward holding window each signal is scored on
+BT_STEP_DAYS  = 182      # re-evaluate every ~6 months
+BT_MIN_HIST   = 2000     # a fund needs ~5.5y history AS OF date T to enter the cohort
+BT_MIN_COHORT = 8        # need >= this many funds in a category at T to rank
+BT_CAP        = 80       # cap funds fetched per category
+
+def _asof(series, T):           return [p for p in series if p[0] <= T]
+def _fwd_ret(series, T, yrs):
+    v0=nav_before(series, T); v1=nav_before(series, T+dt.timedelta(days=int(365.25*yrs)))
+    return None if (not v0 or not v1 or v0<=0) else (v1/v0)**(1.0/yrs)-1.0
+def _asof_metrics(sa):
+    r5=rolling(sa,5)
+    return {"roll5_avg":(sum(r5)/len(r5) if r5 else None),
+            "roll5_min":(min(r5) if r5 else None),
+            "roll5_pos_pct":(sum(1 for r in r5 if r>0)/len(r5) if r5 else None),
+            "sortino":sortino(sa),"max_drawdown":maxdd(sa),"volatility":vol(sa),
+            "cagr_5y":cagr(sa,5),"cagr_1y":cagr(sa,1)}
+
+def backtest():
+    import collections, statistics
+    t0=time.time(); buckets,total,allschemes=discover()
+    tasks=[]
+    for cat in BT_CATS:
+        seen=set(); n=0
+        for code,name in buckets.get(cat,[]):
+            if code in seen: continue
+            seen.add(code); tasks.append((cat,code,name)); n+=1
+            if n>=BT_CAP: break
+    print("backtest: fetching %d funds over %d categories..."%(len(tasks),len(BT_CATS)),file=sys.stderr)
+    data={c:[] for c in BT_CATS}
+    def fetch(it):
+        cat,code,name=it
+        try: return (cat,code,name,fetch_nav(code))
+        except Exception: return (cat,code,name,None)
+    with ThreadPoolExecutor(max_workers=WORKERS) as ex:
+        for cat,code,name,s in ex.map(fetch, tasks):
+            if s and len(s)>=500: data[cat].append((code,name,s))
+
+    today=dt.date.today(); last_eval=today-dt.timedelta(days=int(365.25*BT_FWD_YEARS))
+    stop=today-dt.timedelta(days=int(365.25*(BT_FWD_YEARS+8)))
+    rel=collections.defaultdict(list); absr=collections.defaultdict(list)
+    hit=collections.defaultdict(lambda:[0,0]); n_evals=0
+    cat_tq=collections.defaultdict(list)   # per-category top-quartile excess (for confidence badges)
+    for cat in BT_CATS:
+        funds=data.get(cat,[])
+        if len(funds)<BT_MIN_COHORT: continue
+        T=last_eval
+        while T>=stop:
+            cohort=[]
+            for code,name,s in funds:
+                sa=_asof(s,T)
+                if len(sa)<250 or sa[-1][0] < T-dt.timedelta(days=45): continue
+                if (sa[-1][0]-sa[0][0]).days < BT_MIN_HIST: continue
+                fwd=_fwd_ret(s,T,BT_FWD_YEARS)
+                if fwd is None: continue
+                cohort.append((code,name,sa,fwd))
+            if len(cohort)>=BT_MIN_COHORT:
+                n_evals+=1
+                ms=[_asof_metrics(c[2]) for c in cohort]
+                def colm(k): return [mm.get(k) for mm in ms]
+                scores=[]
+                for mm in ms:
+                    comp=w=0.0
+                    for k,wt in WEIGHTS.items():
+                        comp+=wt*pct_rank(mm.get(k), colm(k), higher=(k!="volatility")); w+=wt
+                    scores.append(comp/w if w else 0.0)
+                order=sorted(range(len(cohort)), key=lambda i:scores[i], reverse=True)
+                qn=max(1,len(cohort)//4); q1=set(order[:qn]); q4=set(order[-qn:])
+                fwds=[c[3] for c in cohort]; med_fwd=statistics.median(fwds)
+                ra=colm("roll5_avg"); r1=colm("cagr_1y")
+                for i,c in enumerate(cohort):
+                    exc=c[3]-med_fwd
+                    def rec(b):
+                        rel[b].append(exc); absr[b].append(c[3]); hit[b][1]+=1; hit[b][0]+=(1 if exc>0 else 0)
+                    rec("All funds")
+                    if i in q1: rec("Top quartile (lens score)"); cat_tq[cat].append(exc)
+                    if i in q4: rec("Bottom quartile (lens score)")
+                    lt=pct_rank(ms[i].get("roll5_avg"), ra, higher=True)
+                    recent=pct_rank(ms[i].get("cagr_1y"), r1, higher=True)
+                    if lt>=0.66 and recent<=0.50: rec("Bounce-back fitters")
+                    if lt<=0.25: rec("Persistent laggards (as-of proxy)")
+            T-=dt.timedelta(days=BT_STEP_DAYS)
+
+    def summ(b):
+        xs=rel[b]
+        if not xs: return None
+        bt,tt=hit[b]
+        return {"n":len(xs),"mean_excess_vs_cohort_pct":round(100*sum(xs)/len(xs),2),
+                "median_excess_pct":round(100*statistics.median(xs),2),
+                "mean_abs_fwd_pct":round(100*sum(absr[b])/len(absr[b]),2),
+                "pct_beating_cohort_median":round(100*bt/tt,1) if tt else None}
+    order_b=["Top quartile (lens score)","Bounce-back fitters","All funds",
+             "Bottom quartile (lens score)","Persistent laggards (as-of proxy)"]
+    # per-category confidence: how much the lens's top-quartile beat the cohort in THAT category
+    by_cat={}
+    for cat in BT_CATS:
+        xs=cat_tq.get(cat,[])
+        if len(xs)<10:
+            by_cat[cat]={"verdict":"untested","edge_pct":None,"n":len(xs)}
+        else:
+            e=round(100*sum(xs)/len(xs),2)
+            v=("strong" if e>1.0 else ("moderate" if e>0.3 else "weak"))
+            by_cat[cat]={"verdict":v,"edge_pct":e,"n":len(xs)}
+    out={"generated":dt.datetime.utcnow().strftime("%Y-%m-%d %H:%M UTC"),
+         "params":{"fwd_years":BT_FWD_YEARS,"step_days":BT_STEP_DAYS,"min_history_days":BT_MIN_HIST,
+                   "categories":BT_CATS,"eval_points":n_evals},
+         "method":("Point-in-time: at each date T, rank each category's funds using ONLY NAV<=T, "
+                   "then measure the forward %d-year return (NAV>T). Excess = a fund's forward return "
+                   "minus its cohort's median that same period, which strips out market timing and "
+                   "isolates selection.")%BT_FWD_YEARS,
+         "survivorship_caveat":("mfapi lists only surviving schemes, so dead/merged funds are absent. "
+                   "This biases EVERY bucket upward; read the SPREAD between buckets, not absolute levels."),
+         "results":{b:summ(b) for b in order_b if summ(b)},
+         "by_category":by_cat}
+    with open("backtest.json","w") as f: json.dump(out,f,indent=1,default=str)
+    print("\n=== NEXT-ALPHA BACKTEST  (fwd=%dy, %d eval points) ==="%(BT_FWD_YEARS,n_evals))
+    print("%-34s %6s %15s %11s %14s"%("bucket","n","excess vs coh%","abs fwd%","%beat median"))
+    for b in order_b:
+        s=summ(b)
+        if s: print("%-34s %6d %15.2f %11.2f %13.1f%%"%(b,s["n"],s["mean_excess_vs_cohort_pct"],s["mean_abs_fwd_pct"],s["pct_beating_cohort_median"]))
+    print("\nPer-category confidence (top-quartile edge vs cohort):")
+    for cat in BT_CATS:
+        bc=by_cat.get(cat,{}); print("  %-18s %-9s %s"%(cat,bc.get("verdict","?"),(("%+.2f%%"%bc["edge_pct"]) if bc.get("edge_pct") is not None else "(too few points)")))
+    print("\nRead the SPREAD: Top-quartile & Bounce-back should sit ABOVE 'All funds';")
+    print("Bottom-quartile & Laggards BELOW it. Survivorship lifts every row equally.")
+    print("Wrote backtest.json in %.1fs."%(time.time()-t0)); return out
+
+if __name__=="__main__":
+    if len(sys.argv)>1 and sys.argv[1]=="backtest": backtest()
+    else: build()
