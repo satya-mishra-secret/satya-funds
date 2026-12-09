@@ -1,10 +1,15 @@
 #!/usr/bin/env python3
 """
-rankings.py  (v9)  —  WHOLE-UNIVERSE Indian mutual-fund ranking engine
+rankings.py  (v10) —  WHOLE-UNIVERSE Indian mutual-fund ranking engine
                       + TIER-0 NEXT-ALPHA LENS (NAV-only)
                       + TIER-1 COST & CAPACITY (free expense-ratio + AUM)
                       + POINT-IN-TIME BACKTEST (`python rankings.py backtest`)
                       + PER-CATEGORY CONFIDENCE (backtest.json "by_category").
+
+v10 fix: Kuvera reports AUM in units of Rs 10 lakh, so AUM showed 10x too high (SBI Contra
+was Rs 4.4 lakh cr instead of ~Rs 44,443 cr). AUM is now divided by 10 -> Rs crore, with a
+sanity ceiling. Capacity ranking was unaffected (it is a within-category rank), only the
+displayed rupee figure was wrong.
 
 v9 adds, to the backtest: a per-category confidence verdict (strong / moderate / weak /
 untested) based on how much the lens's top-quartile beat its cohort IN THAT CATEGORY.
@@ -378,13 +383,20 @@ def _extract_cost(obj):
         if k in obj:
             v=_num(obj[k])
             if v is not None: er=v; break
-    aum=None
-    for k in ("aum","AUM","fund_aum","total_aum","fundAum","aum_in_crores"):
+    aum=None; aum_in_cr=False
+    for k in ("aum_in_crores","aum_cr","aum","AUM","fund_aum","total_aum","fundAum"):
         if k in obj:
             v=_num(obj[k])
-            if v is not None: aum=v; break
+            if v is not None:
+                aum=v; aum_in_cr=k in ("aum_in_crores","aum_cr"); break
     if er is not None and not (0.0 < er < 4.0): er=None       # TER sanity: 0-4%
-    if aum is not None and aum <= 0: aum=None
+    # Kuvera reports AUM in units of Rs 10 lakh (= 0.1 crore), so divide by 10 for Rs crore.
+    # Verified: SBI Contra returns 444431 -> 44,443 cr (matches Value Research / mstock / tickertape).
+    # A field already named "*_in_crores" is left as-is. The weekly log prints a sample so a
+    # future unit change is caught by eye rather than silently mis-scaling.
+    if aum is not None:
+        if not aum_in_cr: aum = aum/10.0
+        if not (0 < aum < 200000): aum=None    # no single Indian scheme exceeds ~Rs 1.2 lakh cr
     return er, aum
 
 def fetch_cost(isin):
