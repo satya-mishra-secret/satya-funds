@@ -1,6 +1,13 @@
 #!/usr/bin/env python3
 """
-rankings.py  (v10) —  WHOLE-UNIVERSE Indian mutual-fund ranking engine
+rankings.py  (v11) —  WHOLE-UNIVERSE Indian mutual-fund ranking engine
+
+v11: keeps each fund's FULL NAV history (metrics now use a ~12-year window so rolling-5y spans
+the fund's life incl. the 2020 crash); records true inception, nav_asof and age_years per fund;
+exposes roll5_from / roll5_to / roll5_n so the UI can say which windows a rolling figure covers;
+and pulls Kuvera's risk label (SEBI riskometer) + manager when present. Fund "star ratings" are
+proprietary and NOT in any free feed, so they are deliberately not sourced.
+
                       + TIER-0 NEXT-ALPHA LENS (NAV-only)
                       + TIER-1 COST & CAPACITY (free expense-ratio + AUM)
                       + POINT-IN-TIME BACKTEST (`python rankings.py backtest`)
@@ -84,7 +91,7 @@ RF         = 0.065     # risk-free proxy for Sortino
 WORKERS    = 8         # parallel NAV fetches (I/O-bound; safe for free API)
 TIMEOUT    = 15        # seconds per request (fail fast, do not hang)
 TRIES      = 2         # attempts per request
-TRIM_DAYS  = 2600      # keep ~7 yrs of NAV for 5-yr metrics (speeds compute)
+TRIM_DAYS  = 4380      # keep ~12 yrs of NAV for metrics (so rolling-5y windows span the fund's life, incl. 2020)
 STALE_DAYS = 45        # if latest NAV older than this -> merged/dead scheme, exclude
 PER_CAT_CAP= 50        # deep-score up to N per category (no serious fund sits below top 50)
 MIN_REG_M  = 18        # min overlapping months for a factor-tilt regression to be trusted
@@ -215,6 +222,8 @@ def _discover_matches(allschemes, inc, exc, cap=4):
 
 # ---------- NAV + metrics ----------
 def fetch_nav(code):
+    # Returns the FULL sorted NAV history (so we can read true inception and give the backtest
+    # maximum history). Callers trim with _trim() for the metric window.
     j = get_json(MFAPI_ONE % code)
     out=[]
     for row in j.get("data", []):
@@ -222,11 +231,13 @@ def fetch_nav(code):
             out.append((dt.datetime.strptime(row["date"],"%d-%m-%Y").date(), float(row["nav"])))
         except Exception: pass
     out.sort(key=lambda x:x[0])
-    if out:                                   # keep only recent history -> faster metrics
-        cutoff=out[-1][0]-dt.timedelta(days=TRIM_DAYS)
-        trimmed=[x for x in out if x[0]>=cutoff]
-        if len(trimmed)>=250: out=trimmed
     return out
+
+def _trim(series):                            # keep the recent window for metric compute
+    if not series: return series
+    cutoff=series[-1][0]-dt.timedelta(days=TRIM_DAYS)
+    t=[x for x in series if x[0]>=cutoff]
+    return t if len(t)>=250 else series
 
 def nav_before(series, target):
     lo,hi,res=0,len(series)-1,None
@@ -292,6 +303,9 @@ def metrics(series):
       "roll5_pos_pct":(sum(1 for r in r5 if r>0)/len(r5) if r5 else None),
       "volatility":vol(series),"sortino":sortino(series),"max_drawdown":maxdd(series),
       "history_days":(series[-1][0]-series[0][0]).days if len(series)>1 else 0,
+      "roll5_n":len(r5),
+      "roll5_from":(series[0][0].isoformat() if series else None),   # windows reach back to here
+      "roll5_to":(series[-1][0].isoformat() if series else None),
       "sharpe":(lambda c5,v:((c5-RF)/v) if (c5 is not None and v) else None)(cagr(series,5),vol(series)),
       "trailing":trailing(series)}
 
@@ -373,6 +387,21 @@ def _num(x):
     except Exception:
         return None
 
+def _extract_meta(obj):
+    """Risk label (Kuvera's SEBI riskometer, e.g. 'Moderate Risk'), manager & start date, when present.
+    These are informational only; absent -> None (never fabricated). 'star rating' is proprietary and
+    not in any free feed, so it is deliberately NOT sourced here."""
+    if isinstance(obj,list): obj=(obj[0] if obj else {})
+    if not isinstance(obj,dict): return {}
+    def pick(keys):
+        for k in keys:
+            v=obj.get(k)
+            if v not in (None,"","NA","N/A"): return v
+        return None
+    return {"risk_label":pick(["crisil_rating","riskometer","risk_rating","risk"]),
+            "manager":pick(["fund_manager","manager","fund_managers"]),
+            "kuvera_start":pick(["start_date","inception_date","launch_date"])}
+
 def _extract_cost(obj):
     """Pull (expense_ratio %, aum crore) from a Kuvera-style record. Tolerant of key
     names + validated ranges, so a changed/odd field yields None (never a fake number)."""
@@ -403,24 +432,26 @@ def fetch_cost(isin):
     for url in (KUVERA_ONE % isin, KUVERA_MIRROR % isin):
         try:
             j=get_json(url, timeout=12, tries=1)
-            er,aum=_extract_cost(j)
-            if er is not None or aum is not None: return er,aum
+            er,aum=_extract_cost(j); meta=_extract_meta(j)
+            if er is not None or aum is not None or meta.get("risk_label"): return er,aum,meta
         except Exception:
             continue
-    return None,None
+    return None,None,{}
 
 def enrich_cost(results, isin_map):
     """Attach expense_ratio + aum to every scored fund (best-effort, parallel)."""
     recs=[r for cat in results for r in results[cat]]
     def work(r):
         isin=isin_map.get(str(r.get("code")))
-        if not isin: return (r,None,None,None)
-        er,aum=fetch_cost(isin)
-        return (r,er,aum,isin)
+        if not isin: return (r,None,None,{},None)
+        er,aum,meta=fetch_cost(isin)
+        return (r,er,aum,meta,isin)
     got=0
     with ThreadPoolExecutor(max_workers=COST_WORKERS) as ex:
-        for r,er,aum,isin in ex.map(work, recs):
+        for r,er,aum,meta,isin in ex.map(work, recs):
             r["isin"]=isin; r["expense_ratio"]=er; r["aum"]=aum
+            if meta.get("risk_label"): r["risk_label"]=meta["risk_label"]
+            if meta.get("manager"):    r["manager"]=meta["manager"]
             if er is not None or aum is not None: got+=1
     print("cost/AUM enriched: %d/%d scored funds carry TER or AUM"%(got,len(recs)),file=sys.stderr)
     for s in [r for r in recs if r.get("expense_ratio") is not None][:3]:
@@ -556,12 +587,16 @@ def spark_series(series, n=24, yrs=5):
 def _fetch_one(item):
     cat,code,name=item
     try:
-        s=fetch_nav(code)
-        if len(s)<250: return (cat,None,name,"short")
-        if (dt.date.today()-s[-1][0]).days > STALE_DAYS:
+        full=fetch_nav(code)
+        if len(full)<250: return (cat,None,name,"short")
+        if (dt.date.today()-full[-1][0]).days > STALE_DAYS:
             return (cat,None,name,"stale NAV (merged/renamed/dead scheme)")
+        inception=full[0][0]; asof=full[-1][0]
+        s=_trim(full)
         m=metrics(s); ok,why=data_ok(cat,m)
-        rec={"code":code,"name":name,"metrics":m,"status":status_for(name),"spark":spark_series(s)}
+        rec={"code":code,"name":name,"metrics":m,"status":status_for(name),"spark":spark_series(s),
+             "inception":inception.isoformat(),"nav_asof":asof.isoformat(),
+             "age_years":round((asof-inception).days/365.25,1)}
         rec["factor"]=fund_tilt(s) if is_factor_cat(cat) else None
         return (cat,(rec if ok else None),name,("" if ok else why))
     except Exception as e:
@@ -572,7 +607,7 @@ def _best_proxy(cands):
     best=None
     for code,name in cands:
         try:
-            s=fetch_nav(code)
+            s=_trim(fetch_nav(code))
             if len(s)<250: continue
             if (dt.date.today()-s[-1][0]).days>STALE_DAYS: continue
             hd=(s[-1][0]-s[0][0]).days
