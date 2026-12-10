@@ -155,6 +155,33 @@ EQUITY_SKIP = ("Index", "Arbitrage", "Liquid")   # cats that get NO factor tilt 
 _FEX = {}      # {factor: {(y,m): factor_excess_return}}
 _MKT = {}      # {(y,m): market_return}
 
+# ------------------------------------------------------------------
+# BENCHMARK PROXIES for ALPHA (benchmark-relative excess return).
+# SEBI (circular 04-Jan-2018, eff 01-Feb-2018) mandates performance be measured
+# vs the TOTAL RETURN variant (TRI) of each category's Tier-1 index. Pure TRI
+# series aren't free in bulk, but a low-cost INDEX FUND's direct-plan NAV tracks
+# its TRI benchmark minus only its ~0.2-0.3% fee + tracking error -> we use that
+# as the proxy (same free AMFI/mfapi feed). Both fund & proxy NAV are NET of fees,
+# so the excess is the alpha the investor actually keeps. Measured alpha is thus
+# CONSERVATIVE (slightly understated by the proxy's own fee). Discovered at runtime.
+# ------------------------------------------------------------------
+BENCHMARK_PROXIES = {
+  "Smallcap250": (["nifty","250","small"], ["fof","fund of fund","etf","momentum","value","quality","alpha","low","equal","esg","100"]),
+  "Midcap150":   (["nifty","150","mid"],   ["fof","fund of fund","etf","momentum","value","quality","alpha","low","equal","esg","250","small","large"]),
+  "Nifty100":    (["nifty","100"],         ["next","fof","fund of fund","etf","momentum","value","quality","alpha","low","equal","esg","200","midcap","smallcap","bank"]),
+  "Nifty500":    (["nifty","500"],         ["momentum","value","quality","alpha","low","equal","fof","fund of fund","etf","multicap","multi cap","next","esg"]),
+}
+# which benchmark proxy each equity category is measured against (Tier-1, approx where noted)
+BENCH_FOR_CAT = {
+  "Small Cap":"Smallcap250", "Mid Cap":"Midcap150", "Large Cap":"Nifty100",
+  "Large & Mid Cap":"Nifty500",   # true Tier-1 is NIFTY LargeMidcap 250; Nifty 500 used as practical proxy
+  "Flexi Cap":"Nifty500", "Focused":"Nifty500", "Contra":"Nifty500", "Value":"Nifty500", "ELSS":"Nifty500",
+  "Multi Cap":"Nifty500",         # true Tier-1 is Nifty500 Multicap 50:25:25; Nifty 500 used as practical proxy
+}
+ALPHA_WY = 3   # rolling window (years) for excess; index-fund proxies mostly start ~2019 so 3y keeps enough windows
+_BENCH = {}      # {key: benchmark proxy NAV series}
+_BENCHNAME = {}  # {key: benchmark proxy fund name}
+
 def is_factor_cat(cat):
     return not any(k in cat for k in EQUITY_SKIP)
 
@@ -598,6 +625,15 @@ def _fetch_one(item):
              "inception":inception.isoformat(),"nav_asof":asof.isoformat(),
              "age_years":round((asof-inception).days/365.25,1)}
         rec["factor"]=fund_tilt(s) if is_factor_cat(cat) else None
+        # benchmark-relative alpha (rolling excess vs Tier-1 index-fund proxy); try 3y then 1y window
+        bkey=BENCH_FOR_CAT.get(cat)
+        al=None
+        if bkey and bkey in _BENCH:
+            for wy in (ALPHA_WY,1):
+                al=rolling_excess(s,_BENCH[bkey],wy=wy)
+                if al: break
+            if al: al["bench"]=_BENCHNAME.get(bkey,bkey)
+        rec["alpha"]=al
         return (cat,(rec if ok else None),name,("" if ok else why))
     except Exception as e:
         return (cat,None,name,str(e)[:60])
@@ -624,10 +660,53 @@ def load_factor_proxies(allschemes):
     mkt_series=mb[1] if mb else None; mkt_name=mb[2] if mb else None
     return fac_series, fac_names, mkt_series, mkt_name
 
+# ---------- benchmark-relative ALPHA (rolling excess) ----------
+def rolling_excess(fund, bench, wy=ALPHA_WY, step=30):
+    """Avg rolling wy-year excess return (fund minus benchmark proxy) over their COMMON window.
+    Both NAV are net of fees -> investor-experienced alpha (conservative: proxy carries its own ~0.25% fee)."""
+    if not fund or not bench: return None
+    w=dt.timedelta(days=int(365.25*wy))
+    ed=min(fund[-1][0], bench[-1][0])
+    cs=max(fund[0][0], bench[0][0])          # common start of overlap
+    start=cs+w
+    if start>ed: return None                 # not enough overlap for one full window
+    diffs=[]; cur=start
+    while cur<=ed:
+        fv0=nav_before(fund,cur-w); fv1=nav_before(fund,cur)
+        bv0=nav_before(bench,cur-w); bv1=nav_before(bench,cur)
+        if fv0 and fv1 and bv0 and bv1 and fv0>0 and bv0>0:
+            diffs.append(((fv1/fv0)**(1/wy)-1)-((bv1/bv0)**(1/wy)-1))
+        cur+=dt.timedelta(days=step)
+    if not diffs: return None
+    # secondary: raw excess CAGR since common start
+    raw=None; yrs=max(0.5,(ed-cs).days/365.25)
+    f1=nav_before(fund,ed); f0=nav_before(fund,cs); b1=nav_before(bench,ed); b0=nav_before(bench,cs)
+    if f0 and f0>0 and b0 and b0>0:
+        raw=((f1/f0)**(1/yrs)-1)-((b1/b0)**(1/yrs)-1)
+    return {"roll_excess_avg":_r(sum(diffs)/len(diffs)),
+            "roll_excess_pos_pct":_r(sum(1 for d in diffs if d>0)/len(diffs)),
+            "n":len(diffs), "wy":wy,
+            "from":start.isoformat(), "to":ed.isoformat(),
+            "raw_excess_cagr":_r(raw), "common_years":round(yrs,1)}
+
+def load_benchmark_proxies(allschemes):
+    bs={}; bn={}
+    for key,(inc,exc) in BENCHMARK_PROXIES.items():
+        b=_best_proxy(_discover_matches(allschemes,inc,exc))
+        if b: bs[key]=b[1]; bn[key]=b[2]
+    return bs, bn
+
 def build():
-    global _FEX,_MKT
+    global _FEX,_MKT,_BENCH,_BENCHNAME
     t0=time.time()
     buckets, total, allschemes = discover()
+
+    # ---- benchmark proxies for alpha (rolling excess vs Tier-1 index-fund NAV) ----
+    _BENCH,_BENCHNAME = load_benchmark_proxies(allschemes)
+    if _BENCH:
+        print("benchmark proxies: %s"%(", ".join("%s<%s>"%(k,_BENCHNAME[k]) for k in _BENCH)),file=sys.stderr)
+    else:
+        print("WARN: no benchmark proxy found -> alpha skipped",file=sys.stderr)
 
     # ---- Tier-0: load factor proxies, build excess maps, read the regime ----
     fac_series, fac_names, mkt_series, mkt_name = load_factor_proxies(allschemes)
@@ -668,7 +747,7 @@ def build():
     out={"generated":dt.datetime.utcnow().strftime("%Y-%m-%d %H:%M UTC"),
          "universe_entries_scanned":total,
          "status_checked":STATUS_CHECKED,
-         "source":"mfapi.in / AMFI open NAV data + Kuvera (free) for expense ratio & AUM; whole-universe auto-discovery; metrics by rankings.py v7 (categories + sparkline + percentiles + trailing + Sharpe + Tier-0 next-alpha lens: factor tilt/regime, mean-reversion, laggard-weeder + Tier-1 cost rank & capacity watch)",
+         "source":"mfapi.in / AMFI open NAV data + Kuvera (free) for expense ratio & AUM; whole-universe auto-discovery; metrics by rankings.py v12 (categories + sparkline + percentiles + trailing + Sharpe + Tier-0 next-alpha lens: factor tilt/regime, mean-reversion, laggard-weeder + Tier-1 cost rank & capacity watch + benchmark-relative ALPHA: rolling excess vs SEBI Tier-1 index-fund proxy)",
          "cost_enriched":cost_got,
          "stale_after_days":90,
          "factor_regime":{
@@ -678,6 +757,14 @@ def build():
             "proxies":fac_names,
             "market_proxy":mkt_name,
             "method":"Returns-based (NAV-only) style inference: each fund's monthly excess-over-market return regressed on each Nifty factor-index proxy's excess. Behaviour, not holdings. Leadership rotates by regime."
+         },
+         "benchmarks":{
+            "proxies":_BENCHNAME,
+            "cat_map":BENCH_FOR_CAT,
+            "window_years":ALPHA_WY,
+            "metric":"alpha = avg rolling %dy excess return (fund minus Tier-1 benchmark proxy)"%ALPHA_WY,
+            "method":"SEBI (04-Jan-2018, eff 01-Feb-2018) mandates benchmarking to the Total Return (TRI) variant of each category's Tier-1 index. Pure TRI isn't free in bulk, so each benchmark is proxied by a low-cost index fund's direct-plan NAV from the same free AMFI/mfapi feed. Fund & proxy are both NET of fees -> this is investor-experienced excess.",
+            "caveat":"CONSERVATIVE: the proxy trails the pure TRI by the index fund's own ~0.2-0.3% fee + tracking error, so real alpha is slightly higher. Index funds for Smallcap250/Midcap150/Nifty500 mostly start ~2019, so the excess window is limited. Large & Mid and Multi Cap use Nifty 500 as a practical proxy for their exact Tier-1 index."
          },
          "categories":{},"meta":{}}
     for cat in buckets:
